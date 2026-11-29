@@ -30,6 +30,7 @@ dev = ["pytest>=7.0", "pytest-cov>=4.0", "httpx>=0.27"]
 folder-actions = "folder_actions.app:main"              # admin API (:8099)
 folder-actions-consumer = "folder_actions.consumer:main"    # recognized-event worker
 folder-actions-reconcile = "folder_actions.reconcile:main"  # periodic reconcile sweep
+folder-actions-repair-classifier-refs = "folder_actions.repair_classifier_refs:cli"  # F1 repair: list (read-only) / --apply --map
 
 [build-system]
 requires = ["setuptools>=61"]
