@@ -157,7 +157,9 @@ class NotifyAction:
         sent, seen = 0, set()
         skipped_self = 0
         for ident_str in expanded:
-            identity = ctx.directory.resolve_principal(ident_str)
+            # A principal of THIS event's tenant; None for someone who holds no
+            # group here, so a uid of another tenant's member is not emailed.
+            identity = ctx.directory.resolve_principal(ident_str, tenant=ctx.tenant)
             # Skip self-notification: the acting user is not emailed (§7.2).
             if actor and (ident_str == actor or (identity and identity.user == actor)):
                 skipped_self += 1

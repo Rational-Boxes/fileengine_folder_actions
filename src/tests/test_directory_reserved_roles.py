@@ -87,3 +87,94 @@ def test_search_applies_the_same_rule(groups):
     (got,) = Directory(_cfg()).search("carl")
     assert "system_admin" not in got.roles and "tenant_admin" in got.roles
     assert got.roles.count("tenant_admin") == 1
+
+
+# --- scoped to the event's tenant (same class as S11) ------------------------
+#
+# Directory searched the whole tenant base, so a principal's roles were the union
+# of their groups across every tenant, and a member of tenant A resolved (and was
+# emailed) for tenant B's events by uid. Now: roles held IN the tenant, and no
+# group there means not a member -> None, as discussion's Directory does.
+
+class _ScopedConn(_Conn):
+    def __init__(self, cfg, by_tenant):
+        super().__init__([])
+        self.cfg = cfg
+        self.by_tenant = by_tenant
+        self.bases = []
+
+    def search(self, base, filt, **kw):
+        self.bases.append(base)
+        if base.startswith("ou=users"):
+            return super().search(base, filt, **kw)
+        cns = []
+        for tenant, groups in self.by_tenant.items():
+            if base in (f"ou={tenant},{self.cfg.ldap_tenant_base}", self.cfg.ldap_tenant_base):
+                cns.extend(groups)
+        self.entries = [_Entry(f"cn={g}", cn=g) for g in cns]
+        return True
+
+
+@pytest.fixture
+def scoped(monkeypatch):
+    cfg = _cfg()
+    conn = _ScopedConn(cfg, {"alpha": ["engineering"], "beta": ["users"]})
+    monkeypatch.setattr(directory_mod, "Server", lambda *a, **k: object())
+    monkeypatch.setattr(directory_mod, "Connection", lambda *a, **k: conn)
+    return cfg, conn
+
+
+def test_resolve_principal_returns_only_the_tenants_roles(scoped):
+    cfg, conn = scoped
+    got = Directory(cfg).resolve_principal("carl", tenant="beta")
+    assert got.roles == ["users"] and got.tenant == "beta"
+    assert cfg.ldap_tenant_base not in conn.bases            # never the union
+
+
+def test_a_principal_with_no_group_in_the_tenant_is_not_resolved(scoped):
+    cfg, _ = scoped
+    assert Directory(cfg).resolve_principal("carl", tenant="gamma") is None
+
+
+def test_resolve_principal_defaults_to_the_configured_tenant(scoped):
+    cfg, conn = scoped
+    cfg.tenant = "alpha"
+    assert Directory(cfg).resolve_principal("carl").roles == ["engineering"]
+
+
+def test_search_offers_only_members_of_the_tenant(scoped):
+    cfg, _ = scoped
+    (got,) = Directory(cfg).search("carl", tenant="alpha")
+    assert got.roles == ["engineering"] and got.tenant == "alpha"
+    assert Directory(cfg).search("carl", tenant="gamma") == []
+
+
+def test_notify_resolves_recipients_in_the_events_tenant():
+    from folder_actions.plugins.notify import NotifyAction
+    asked, sent = [], []
+
+    class Dir:
+        def resolve_principal(self, ident, tenant=None):
+            asked.append(tenant)
+            # carl is a member of alpha only.
+            if tenant == "alpha":
+                return types.SimpleNamespace(user=ident, email=f"{ident}@x.com")
+            return None
+
+    class Mailer:
+        configured = True
+
+        def send(self, to, subject, text, html):
+            sent.append(to)
+            return True
+
+    def ctx(tenant):
+        return types.SimpleNamespace(tenant=tenant, folder_uid="f", binding_id="b", core=None,
+                                     mailer=Mailer(), directory=Dir(), store=None,
+                                     config=types.SimpleNamespace(frontend_base_url=""))
+    ev = {"type": "file.created", "actor": "bob", "file_uid": "f1", "name": "n"}
+    cfgm = NotifyAction.ConfigModel(recipients=["carl"])
+    NotifyAction().execute({**ev, "tenant": "beta"}, cfgm, ctx("beta"))
+    assert asked == ["beta"] and sent == []          # not a member of beta: no email
+    NotifyAction().execute({**ev, "tenant": "alpha"}, cfgm, ctx("alpha"))
+    assert sent == ["carl@x.com"]

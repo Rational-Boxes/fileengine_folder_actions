@@ -33,31 +33,27 @@ from ldap3 import Server, Connection, ALL, SUBTREE
 from ldap3.core.exceptions import LDAPException
 
 from .ldap_auth import Identity
-from .tenant_access import is_reserved_role_name
+from .tenant_access import roles_in_tenant
 
 log = logging.getLogger("folder_actions.directory")
-
-
-def _roles_from_groups(entries) -> list[str]:
-    """Group ``cn``s as roles, by the same rule as tenant_access.roles_in_tenant:
-    reserved names (``system_*``, ``tenant_admin`` ...) confer nothing, and
-    ``administrators`` maps to the core's ``tenant_admin`` -- never to
-    ``system_admin`` (PLAN_security_and_function_gaps.md S12)."""
-    roles: list[str] = []
-    for e in entries:
-        cn = str(e.cn)
-        if cn and cn not in roles and not is_reserved_role_name(cn):
-            roles.append(cn)
-    if "administrators" in roles and "tenant_admin" not in roles:
-        roles.append("tenant_admin")
-    return roles
 
 
 class Directory:
     def __init__(self, config):
         self.config = config
 
-    def resolve_principal(self, identifier: str) -> Optional[Identity]:
+    def resolve_principal(self, identifier: str,
+                          tenant: Optional[str] = None) -> Optional[Identity]:
+        """Resolve one identifier to a principal of ``tenant`` (default: the
+        configured one), with the roles they hold IN that tenant.
+
+        ``None`` when they hold no group there: not a member. This used to
+        search the whole tenant base, so a principal's roles were the union of
+        their groups in every tenant and a member of another tenant resolved
+        (and was emailed about this tenant's files) by uid. The rule is
+        tenant_access.roles_in_tenant, shared with the credential paths: reserved
+        names confer nothing and ``administrators`` maps to ``tenant_admin``.
+        """
         cfg = self.config
         identifier = (identifier or "").strip()
         if not identifier:
@@ -80,22 +76,25 @@ class Directory:
             email = str(entry.mail) if "mail" in entry and entry.mail else (
                 identifier if "@" in identifier else "")
 
-            svc.search(cfg.ldap_tenant_base,
-                       f"(&(objectClass=groupOfNames)(member={user_dn}))",
-                       search_scope=SUBTREE, attributes=["cn"])
-            roles = _roles_from_groups(svc.entries)
+            scope = tenant or cfg.tenant
+            roles = roles_in_tenant(svc, cfg, user_dn, scope)
+            if not roles:
+                return None          # not a member of this tenant
 
-            return Identity(user=uid, roles=roles, tenant=cfg.tenant, authenticated=False, email=email)
+            return Identity(user=uid, roles=roles, tenant=scope, authenticated=False, email=email)
         except LDAPException:
             log.warning("directory: lookup failed for %s", identifier, exc_info=True)
             return None
         finally:
             svc.unbind()
 
-    def search(self, query: str, limit: int = 8) -> list[Identity]:
-        """Candidate users matching ``query`` (uid/email/name substring), with roles
-        resolved — for @mention autocomplete. The caller ACL-filters by the anchor
-        (§5.1). Returns [] on empty query or an unreachable directory."""
+    def search(self, query: str, limit: int = 8,
+               tenant: Optional[str] = None) -> list[Identity]:
+        """MEMBERS of ``tenant`` (default: the configured one) matching ``query``
+        (uid/email/name substring), with their roles IN that tenant. The LDAP
+        user base is shared by every tenant, so a principal with no group in this
+        one is never offered. Returns [] on empty query or an unreachable
+        directory."""
         cfg = self.config
         q = (query or "").strip()
         if not q:
@@ -106,6 +105,7 @@ class Directory:
         except LDAPException:
             log.warning("directory: service bind failed", exc_info=True)
             return []
+        scope = tenant or cfg.tenant
         out: list[Identity] = []
         try:
             svc.search(cfg.ldap_user_base, f"(|(uid=*{q}*)(mail=*{q}*)(cn=*{q}*))",
@@ -115,11 +115,10 @@ class Directory:
                 if not uid:
                     continue
                 email = str(entry.mail) if "mail" in entry and entry.mail else ""
-                svc.search(cfg.ldap_tenant_base,
-                           f"(&(objectClass=groupOfNames)(member={entry.entry_dn}))",
-                           search_scope=SUBTREE, attributes=["cn"])
-                roles = _roles_from_groups(svc.entries)
-                out.append(Identity(user=uid, roles=roles, tenant=cfg.tenant,
+                roles = roles_in_tenant(svc, cfg, entry.entry_dn, scope)
+                if not roles:
+                    continue     # not a member of this tenant — never offered
+                out.append(Identity(user=uid, roles=roles, tenant=scope,
                                     authenticated=False, email=email))
         except LDAPException:
             log.warning("directory: search failed for %s", q, exc_info=True)

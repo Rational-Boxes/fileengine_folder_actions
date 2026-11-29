@@ -43,7 +43,7 @@ def _ctx(**kw):
             return True
 
     class Directory:
-        def resolve_principal(self, ident):
+        def resolve_principal(self, ident, tenant=None):
             return types.SimpleNamespace(user=ident, email=f"{ident}@x.com")
 
     ctx = types.SimpleNamespace(
