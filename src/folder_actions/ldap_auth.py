@@ -17,8 +17,8 @@
 
 Mirrors CSAI / the FileEngine MCP server: a real bind authenticates the user,
 roles come from group membership, and a tenant's ``administrators`` group maps to
-the core's ``system_admin`` role. The resolved identity is forwarded to the gRPC
-core, which enforces ACLs.
+the core's ``tenant_admin`` role (never ``system_admin``; S12). The resolved
+identity is forwarded to the gRPC core, which enforces ACLs.
 """
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -40,10 +40,13 @@ class Identity:
 
     @property
     def is_admin(self) -> bool:
-        """Tenant administrator (or system_admin) — gates redaction (§5b) and
-        invisible viewing (§10h). ``administrators`` maps to ``system_admin`` at
-        authentication time, so either marks an admin."""
-        return "administrators" in self.roles or "system_admin" in self.roles
+        """Tenant administrator — gates redaction (§5b) and invisible viewing
+        (§10h). The ``administrators`` group maps to the core's ``tenant_admin``
+        role at authentication time (never to ``system_admin``, S12), so either
+        spelling marks an admin. ``system_admin`` still counts, but only a
+        trusted service identity can carry it: tenant_access strips it from
+        every user credential."""
+        return bool({"administrators", "tenant_admin", "system_admin"} & set(self.roles or []))
 
 
 class _ServerUnreachable(Exception):

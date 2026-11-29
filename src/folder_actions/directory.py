@@ -33,8 +33,24 @@ from ldap3 import Server, Connection, ALL, SUBTREE
 from ldap3.core.exceptions import LDAPException
 
 from .ldap_auth import Identity
+from .tenant_access import is_reserved_role_name
 
 log = logging.getLogger("folder_actions.directory")
+
+
+def _roles_from_groups(entries) -> list[str]:
+    """Group ``cn``s as roles, by the same rule as tenant_access.roles_in_tenant:
+    reserved names (``system_*``, ``tenant_admin`` ...) confer nothing, and
+    ``administrators`` maps to the core's ``tenant_admin`` -- never to
+    ``system_admin`` (PLAN_security_and_function_gaps.md S12)."""
+    roles: list[str] = []
+    for e in entries:
+        cn = str(e.cn)
+        if cn and cn not in roles and not is_reserved_role_name(cn):
+            roles.append(cn)
+    if "administrators" in roles and "tenant_admin" not in roles:
+        roles.append("tenant_admin")
+    return roles
 
 
 class Directory:
@@ -64,16 +80,10 @@ class Directory:
             email = str(entry.mail) if "mail" in entry and entry.mail else (
                 identifier if "@" in identifier else "")
 
-            roles: list[str] = []
             svc.search(cfg.ldap_tenant_base,
                        f"(&(objectClass=groupOfNames)(member={user_dn}))",
                        search_scope=SUBTREE, attributes=["cn"])
-            for e in svc.entries:
-                cn = str(e.cn)
-                if cn and cn not in roles:
-                    roles.append(cn)
-            if "administrators" in roles and "system_admin" not in roles:
-                roles.append("system_admin")
+            roles = _roles_from_groups(svc.entries)
 
             return Identity(user=uid, roles=roles, tenant=cfg.tenant, authenticated=False, email=email)
         except LDAPException:
@@ -105,16 +115,10 @@ class Directory:
                 if not uid:
                     continue
                 email = str(entry.mail) if "mail" in entry and entry.mail else ""
-                roles: list[str] = []
                 svc.search(cfg.ldap_tenant_base,
                            f"(&(objectClass=groupOfNames)(member={entry.entry_dn}))",
                            search_scope=SUBTREE, attributes=["cn"])
-                for e in svc.entries:
-                    cn = str(e.cn)
-                    if cn and cn not in roles:
-                        roles.append(cn)
-                if "administrators" in roles and "system_admin" not in roles:
-                    roles.append("system_admin")
+                roles = _roles_from_groups(svc.entries)
                 out.append(Identity(user=uid, roles=roles, tenant=cfg.tenant,
                                     authenticated=False, email=email))
         except LDAPException:

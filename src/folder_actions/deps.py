@@ -19,7 +19,9 @@
 gates the administrator-only surfaces (redaction §5b, invisible viewing §10h).
 
 M0 note: admin is determined from the caller's resolved roles (``administrators`` /
-``system_admin``, mapped at LDAP auth time — see ldap_auth.Identity.is_admin). A
+``tenant_admin``, mapped at LDAP auth time — see ldap_auth.Identity.is_admin).
+No user credential carries ``system_admin`` (tenant_access strips it, S12), so
+``require_system_admin`` admits only a trusted service identity. A
 stricter authoritative LDAP group check (as ldap_manager does) can replace this
 without changing call sites.
 """
