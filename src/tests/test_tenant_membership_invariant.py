@@ -277,6 +277,7 @@ def test_bridge_verifier_refuses_a_foreign_tenant(monkeypatch):
 
     monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
     monkeypatch.setattr(bridge_auth.token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda t, s, i: True)
 
     tok = _mint({"sub": "alice", "tenant": "alpha", "jti": "j1",
                  "roles": {"alpha": ["users"]}, "exp": int(time.time()) + 3600})
