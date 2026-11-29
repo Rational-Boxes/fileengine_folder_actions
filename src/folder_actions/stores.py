@@ -50,6 +50,18 @@ def _rows(cur) -> list[dict]:
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+class ClassifierSetNotFound(LookupError):
+    """The classifier set does not exist (in this tenant)."""
+
+
+class RevisionConflict(Exception):
+    """The set was saved by someone else since the caller loaded it."""
+
+    def __init__(self, current_revision: int):
+        super().__init__(f"classifier set is at revision {current_revision}")
+        self.current_revision = int(current_revision)
+
+
 class Store:
     def __init__(self, config):
         self.config = config
@@ -173,16 +185,84 @@ class Store:
             conn.close()
 
     # ---------------- classifier sets ----------------
+    @staticmethod
+    def _insert_classifiers(cur, set_id: str, classifiers: list[dict]) -> None:
+        """Insert a set's classifications + terms on the caller's cursor (and so in
+        the caller's transaction). Each item: {name, position?, terms:[{term,
+        distance, weight}]}; a missing position is the item's index."""
+        for index, c in enumerate(classifiers or []):
+            position = c.get("position")
+            cur.execute("INSERT INTO classifier (set_id, name, position) VALUES (%s,%s,%s) "
+                        "RETURNING id",
+                        (set_id, str(c["name"]), int(index if position is None else position)))
+            cid = cur.fetchone()[0]
+            for t in c.get("terms") or []:
+                weight = t.get("weight")
+                cur.execute("INSERT INTO classifier_term (classifier_id, term, distance, weight) "
+                            "VALUES (%s,%s,%s,%s)",
+                            (cid, str(t.get("term", "")), int(t.get("distance") or 0),
+                             float(1.0 if weight is None else weight)))
+
     def create_classifier_set(self, tenant: str, name: str, created_by: str = "",
-                              managed_by: Optional[str] = None) -> str:
+                              managed_by: Optional[str] = None,
+                              classifiers: Optional[list[dict]] = None) -> str:
+        """Create a set with its classifications + terms in ONE transaction, so a
+        failure part-way leaves no half-built set behind."""
         conn = self._conn_t(tenant)
         try:
             with conn.cursor() as cur:
                 cur.execute("INSERT INTO classifier_set (name, created_by, managed_by) "
                             "VALUES (%s,%s,%s) RETURNING id", (name, created_by, managed_by))
                 sid = cur.fetchone()[0]
+                self._insert_classifiers(cur, sid, classifiers or [])
             conn.commit()
             return str(sid)
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def replace_classifier_set(self, tenant: str, set_id: str, *,
+                               name: Optional[str] = None,
+                               classifiers: Optional[list[dict]] = None,
+                               expected_revision: Optional[int] = None) -> int:
+        """Save a set IN PLACE (F1). One connection, one transaction: lock the row,
+        check the revision the editor loaded, rename + bump the revision, replace
+        the classifications (terms cascade) when ``classifiers`` is given. The id,
+        ``managed_by``, ``created_by`` and ``created_at`` are never rewritten, so
+        every binding and sorter route that references the set keeps resolving.
+
+        Raises ClassifierSetNotFound / RevisionConflict; any other failure rolls
+        the whole save back and the old definition stands. Returns the new
+        revision."""
+        conn = self._conn_t(tenant)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, revision FROM classifier_set WHERE id = %s FOR UPDATE",
+                            (set_id,))
+                row = cur.fetchone()
+                if row is None:
+                    raise ClassifierSetNotFound(set_id)
+                current = int(row[1])
+                if expected_revision is not None and int(expected_revision) != current:
+                    raise RevisionConflict(current)
+                if name:
+                    cur.execute("UPDATE classifier_set SET name = %s, revision = revision + 1, "
+                                "updated_at = now() WHERE id = %s RETURNING revision",
+                                (name, set_id))
+                else:
+                    cur.execute("UPDATE classifier_set SET revision = revision + 1, "
+                                "updated_at = now() WHERE id = %s RETURNING revision", (set_id,))
+                revision = int(cur.fetchone()[0])
+                if classifiers is not None:
+                    cur.execute("DELETE FROM classifier WHERE set_id = %s", (set_id,))
+                    self._insert_classifiers(cur, set_id, classifiers)
+            conn.commit()
+            return revision
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -193,6 +273,10 @@ class Store:
                 cur.execute("INSERT INTO classifier (set_id, name, position) VALUES (%s,%s,%s) "
                             "RETURNING id", (set_id, name, position))
                 cid = cur.fetchone()[0]
+                # A change to the set: an editor holding the old revision must not
+                # then silently overwrite it.
+                cur.execute("UPDATE classifier_set SET revision = revision + 1, "
+                            "updated_at = now() WHERE id = %s", (set_id,))
             conn.commit()
             return str(cid)
         finally:
@@ -204,27 +288,39 @@ class Store:
             with conn.cursor() as cur:
                 cur.execute("INSERT INTO classifier_term (classifier_id, term, distance, weight) "
                             "VALUES (%s,%s,%s,%s)", (classifier_id, term, int(distance), float(weight)))
+                cur.execute("UPDATE classifier_set SET revision = revision + 1, "
+                            "updated_at = now() WHERE id = "
+                            "(SELECT set_id FROM classifier WHERE id = %s)", (classifier_id,))
             conn.commit()
         finally:
             conn.close()
 
-    def list_classifier_sets(self, tenant: str) -> list[dict]:
+    def list_classifier_sets(self, tenant: str, managed_by: Optional[str] = None) -> list[dict]:
+        """All the tenant's sets, or only those whose ``managed_by`` is exactly
+        ``managed_by`` (provisioning finds the sets it owns this way)."""
         conn = self._conn_t(tenant, readonly=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT id, name, created_by, managed_by, created_at, updated_at "
-                            "FROM classifier_set ORDER BY name")
+                sql = ("SELECT id, name, revision, created_by, managed_by, created_at, "
+                       "updated_at FROM classifier_set")
+                params: tuple = ()
+                if managed_by is not None:
+                    sql += " WHERE managed_by = %s"
+                    params = (managed_by,)
+                cur.execute(sql + " ORDER BY name", params)
                 return _rows(cur)
         finally:
             conn.close()
 
     def get_classifier_set_full(self, tenant: str, set_id: str) -> Optional[dict]:
         """The set with nested classifiers+terms — for scoring and YAML export.
-        Shape: {id, name, classifiers:[{id, name, terms:[{term, distance, weight}]}]}."""
+        Shape: {id, name, revision, managed_by, created_by, created_at, updated_at,
+        classifiers:[{id, name, terms:[{term, distance, weight}]}]}."""
         conn = self._conn_t(tenant, readonly=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT id, name, managed_by FROM classifier_set WHERE id = %s", (set_id,))
+                cur.execute("SELECT id, name, revision, managed_by, created_by, created_at, "
+                            "updated_at FROM classifier_set WHERE id = %s", (set_id,))
                 head = _row(cur)
                 if head is None:
                     return None

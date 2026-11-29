@@ -43,13 +43,14 @@ from typing import Optional
 from fastapi import (APIRouter, Depends, File, HTTPException, Request,
                      UploadFile)
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from . import classifier_io
 from .classifier import document_classifier_simple, find_term_matches, normalize_text
 from .config import Config
 from .deps import identity, require_tenant_admin
 from .ldap_auth import Identity
+from .stores import ClassifierSetNotFound, RevisionConflict
 
 log = logging.getLogger("folder_actions.classifier_api")
 
@@ -57,16 +58,49 @@ router = APIRouter()
 
 
 # -------------------------------- sets -------------------------------------
+class TermIn(BaseModel):
+    term: str
+    distance: int = 0
+    weight: float = 1.0
+
+    @field_validator("distance", mode="before")
+    @classmethod
+    def _distance_default(cls, v):
+        return 0 if v is None else v
+
+    @field_validator("weight", mode="before")
+    @classmethod
+    def _weight_default(cls, v):
+        return 1.0 if v is None else v
+
+
+class ClassifierIn(BaseModel):
+    """One classification in a set definition (POST / PUT). Extra keys the editor
+    carries along (e.g. the old classification ``id``) are ignored."""
+    name: str
+    position: Optional[int] = None
+    terms: list[TermIn] = []
+
+
+def _definition(classifiers: Optional[list[ClassifierIn]]) -> Optional[list[dict]]:
+    return None if classifiers is None else [c.model_dump() for c in classifiers]
+
+
 class SetCreate(BaseModel):
     name: str
     # Set by the provisioning service (§14a) to mark the set externally managed.
     managed_by: Optional[str] = None
+    # Optional classifications + terms, created with the set in one transaction (F2).
+    classifiers: Optional[list[ClassifierIn]] = None
 
 
 class SetUpdate(BaseModel):
     name: Optional[str] = None
+    # The revision the editor loaded; a save against a newer one is refused (409).
+    # Omitted: last write wins.
+    revision: Optional[int] = None
     # Optional full replacement of the set's classifications+terms.
-    classifiers: Optional[list[dict]] = None
+    classifiers: Optional[list[ClassifierIn]] = None
 
 
 class ClassifierCreate(BaseModel):
@@ -103,19 +137,32 @@ def _member_view(full: dict) -> dict:
 
 
 @router.get("/classifier-sets")
-def list_sets(request: Request, ident: Identity = Depends(identity)) -> list[dict]:
-    sets = request.app.state.store.list_classifier_sets(ident.tenant)
+def list_sets(request: Request, managed_by: Optional[str] = None,
+              ident: Identity = Depends(identity)) -> list[dict]:
+    """``?managed_by=<marker>`` returns only the sets with exactly that marker."""
+    sets = request.app.state.store.list_classifier_sets(ident.tenant, managed_by=managed_by)
     if ident.is_admin:
         return sets
     return [{"id": s["id"], "name": s["name"]} for s in sets]
 
 
+def _saved(store, tenant: str, set_id: str) -> dict:
+    full = store.get_classifier_set_full(tenant, set_id)
+    if full is None:     # deleted between the commit and this read
+        raise HTTPException(status_code=404, detail="Classifier set not found")
+    return full
+
+
 @router.post("/classifier-sets")
 def create_set(request: Request, body: SetCreate,
                ident: Identity = Depends(require_tenant_admin)) -> dict:
-    set_id = request.app.state.store.create_classifier_set(
-        ident.tenant, body.name, created_by=ident.user, managed_by=body.managed_by)
-    return {"id": set_id, "name": body.name, "managed_by": body.managed_by}
+    """Create a set — with its classifications and terms when ``classifiers`` is
+    given, all in one transaction. Returns the saved set (id, revision, ...)."""
+    store = request.app.state.store
+    set_id = store.create_classifier_set(
+        ident.tenant, body.name, created_by=ident.user, managed_by=body.managed_by,
+        classifiers=_definition(body.classifiers))
+    return _saved(store, ident.tenant, set_id)
 
 
 @router.get("/classifier-sets/{set_id}")
@@ -130,29 +177,23 @@ def get_set(set_id: str, request: Request,
 @router.put("/classifier-sets/{set_id}")
 def update_set(set_id: str, request: Request, body: SetUpdate,
                ident: Identity = Depends(require_tenant_admin)) -> dict:
-    """Replace a set's definition. The available Store primitives have no in-place
-    rename/patch, so a full replace is done by rebuilding from the (optionally new)
-    name + classifiers. NOTE: this mints a **new** set id — callers that reference
-    the set by id (e.g. ``sorter_route.classifier_set_id``) must be re-pointed.
-    A dedicated ``Store.update_classifier_set`` would let this preserve the id (TODO)."""
+    """Save a set IN PLACE: the id never changes, so bindings and sorter routes that
+    reference it keep working. ``managed_by`` and ``created_by`` are kept and the
+    revision is bumped. With ``revision`` in the body, a save against a set someone
+    else has saved since is refused with 409 ``revision_conflict``. ``classifiers``,
+    when given, replaces the whole definition; the save is one transaction, so a
+    failure part-way leaves the previous definition intact."""
     store = request.app.state.store
-    existing = store.get_classifier_set_full(ident.tenant, set_id)
-    if existing is None:
+    try:
+        store.replace_classifier_set(
+            ident.tenant, set_id, name=body.name, classifiers=_definition(body.classifiers),
+            expected_revision=body.revision)
+    except ClassifierSetNotFound:
         raise HTTPException(status_code=404, detail="Classifier set not found")
-
-    name = body.name or existing.get("name")
-    classifiers = body.classifiers if body.classifiers is not None else existing.get("classifiers", [])
-
-    store.delete_classifier_set(ident.tenant, set_id)
-    new_id = store.create_classifier_set(ident.tenant, str(name), created_by=ident.user)
-    for position, c in enumerate(classifiers or []):
-        cid = store.add_classifier(ident.tenant, new_id, str(c["name"]),
-                                   position=c.get("position", position))
-        for t in c.get("terms", []) or []:
-            store.add_term(ident.tenant, cid, str(t.get("term", "")),
-                           int(t.get("distance", 0) or 0),
-                           float(t.get("weight", 1.0) if t.get("weight") is not None else 1.0))
-    return store.get_classifier_set_full(ident.tenant, new_id)
+    except RevisionConflict as e:
+        raise HTTPException(status_code=409, detail={
+            "code": "revision_conflict", "current_revision": e.current_revision})
+    return _saved(store, ident.tenant, set_id)
 
 
 @router.delete("/classifier-sets/{set_id}")
