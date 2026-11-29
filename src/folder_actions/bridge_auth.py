@@ -62,6 +62,13 @@ class BridgeTokenVerifier:
             # after the bridge itself has begun refusing it.
             if not token_revocation.permits(str(claims.get("jti") or "")):
                 return None
+            # S5 auto_disable: a suspension in the tenant this request acts in
+            # writes a per-user revocation epoch; a session issued at or before
+            # it is refused here, not honoured until its exp.
+            active = tenant or claims.get("tenant") or "default"
+            if not token_revocation.permits_user(
+                    active, str(claims.get("sub") or ""), claims.get("iat")):
+                return None
             got = identity_from_claims(claims, tenant)
             if got is None:
                 return None
