@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS "{schema}".classifier_set (
 -- Externally-managed marker (provisioning §14a): when set, an integration owns this
 -- config; the admin UI warns that edits may be overwritten on the next sync.
 ALTER TABLE "{schema}".classifier_set ADD COLUMN IF NOT EXISTS managed_by text;
+-- Optimistic concurrency for the editor (F1): every save bumps it, and a save that
+-- carries the revision it loaded is refused (409) when someone saved in between.
+ALTER TABLE "{schema}".classifier_set ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
+ALTER TABLE "{schema}".classifier_set ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS "{schema}".classifier (
     id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     set_id    uuid NOT NULL REFERENCES "{schema}".classifier_set(id) ON DELETE CASCADE,

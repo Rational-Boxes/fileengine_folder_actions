@@ -86,10 +86,9 @@ def import_classifier_from_yaml(store, tenant: str, yaml_content: str,
         if not isinstance(classifier_data, dict) or "name" not in classifier_data:
             raise HTTPException(status_code=400, detail="Invalid classifier format in YAML")
 
-    set_id = store.create_classifier_set(tenant, str(data["name"]), created_by=created_by)
+    definition = []
     for position, classifier_data in enumerate(classifiers):
-        classifier_id = store.add_classifier(
-            tenant, set_id, str(classifier_data["name"]), position=position)
+        terms = []
         for term_data in classifier_data.get("terms", []) or []:
             if isinstance(term_data, dict):
                 term = term_data.get("term", "")
@@ -99,6 +98,11 @@ def import_classifier_from_yaml(store, tenant: str, yaml_content: str,
                 term = getattr(term_data, "term", "")
                 distance = getattr(term_data, "distance", 0)
                 weight = getattr(term_data, "weight", 1.0)
-            store.add_term(tenant, classifier_id, str(term), int(distance or 0),
-                           float(weight if weight is not None else 1.0))
+            terms.append({"term": str(term), "distance": int(distance or 0),
+                          "weight": float(weight if weight is not None else 1.0)})
+        definition.append({"name": str(classifier_data["name"]), "position": position,
+                           "terms": terms})
+    # One transaction: a malformed term part-way leaves no half-imported set.
+    set_id = store.create_classifier_set(tenant, str(data["name"]), created_by=created_by,
+                                         classifiers=definition)
     return set_id

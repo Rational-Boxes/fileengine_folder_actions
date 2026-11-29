@@ -35,7 +35,7 @@ FULL = {"id": "s1", "name": "Invoices", "managed_by": None,
 
 
 class _Store:
-    def list_classifier_sets(self, tenant):
+    def list_classifier_sets(self, tenant, managed_by=None):
         return [{"id": "s1", "name": "Invoices", "created_by": "admin@x", "managed_by": None}]
 
     def get_classifier_set_full(self, tenant, set_id):

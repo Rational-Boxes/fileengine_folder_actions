@@ -217,21 +217,36 @@ def _check_events(plugin, on_events) -> None:
             f"{', '.join(sorted(supported))}"))
 
 
+def _run_prepare(plugin, cfg: dict, csai, tenant: str) -> dict:
+    hook = getattr(plugin, "prepare_config", None)
+    if hook is None:
+        return cfg
+    try:
+        return hook(cfg, csai, tenant)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 def _prepare(request: Request, plugin, cfg: dict, tenant: str) -> dict:
     """A plug-in's save-time step (``prepare_config``), e.g. the extract action
     pinning prompt-set revisions."""
-    hook = getattr(plugin, "prepare_config", None)
-    if hook is None:
+    if getattr(plugin, "prepare_config", None) is None:
         return cfg
     csai = getattr(request.app.state, "csai", None)
     if csai is None:
         from .csai_client import CsaiClient
         csai = CsaiClient(request.app.state.config)
         request.app.state.csai = csai
-    try:
-        return hook(cfg, csai, tenant)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+    return _run_prepare(plugin, cfg, csai, tenant)
+
+
+def validate_binding_config(config: Config, csai, tenant: str, action_type: str,
+                            cfg: dict) -> dict:
+    """The binding PUT's config path, for callers outside a request (the
+    classifier-reference repair tool): validate against the plug-in's ConfigModel,
+    then run its save-time step. Raises HTTPException (400/422) on refusal."""
+    plugin = _validate_config(config, action_type, cfg)
+    return _run_prepare(plugin, cfg, csai, tenant)
 
 
 # ----------------------------- action types --------------------------------
