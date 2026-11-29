@@ -22,14 +22,43 @@ recipient fans out to all members of the tenant role. The actor is never
 self-notified; SMTP being unconfigured skips the run (logged, no email)."""
 from __future__ import annotations
 
+import html as _html
 import logging
-from typing import Optional
+import re
+from typing import Callable, Optional
 
 from pydantic import BaseModel, field_validator
 
 from .base import ActionContext, ActionResult, FieldDescriptor, register
 
 log = logging.getLogger("folder_actions.plugins.notify")
+
+# A {placeholder}. Only names present in the value map are substituted; anything
+# else (unknown names, ``{}``, ``{{x}}``) is left exactly as written.
+_PLACEHOLDER = re.compile(r"\{([^{}\s]+)\}")
+# What may not appear in a header line (mirrors ldap_manager email.render_subject).
+_HEADER_UNSAFE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+
+def _header_safe(s: str) -> str:
+    """One header line: CR, LF and other control characters fold to a space."""
+    return _HEADER_UNSAFE.sub(" ", s or "").strip()
+
+
+def _fill(template: str, values: dict, transform: Callable[[str], str]) -> str:
+    """Substitute every known {placeholder} in ONE pass, passing each value
+    through ``transform``. One pass is the point: a value that itself contains
+    ``{link}`` is output as typed, never expanded again (S4)."""
+    def repl(m: "re.Match[str]") -> str:
+        key = m.group(1)
+        if key not in values:
+            return m.group(0)
+        return transform(str(values[key]))
+    return _PLACEHOLDER.sub(repl, template or "")
+
+
+def _esc(v: str) -> str:
+    return _html.escape(v, quote=True)
 
 # The recognized event types notify may bind to (SPECIFICATIONS.md §3.1).
 SUPPORTED = frozenset({
@@ -82,7 +111,8 @@ class NotifyAction:
                 key="template", label="Email template", type="ref", required=False,
                 options_source="notify_templates",
                 help="Optional event-notification email template (managed under "
-                     "System → Notification templates). Blank uses the built-in default.",
+                     "System → Email templates → Event notifications). Blank uses the "
+                     "built-in default.",
             ),
         ]
 
@@ -110,8 +140,8 @@ class NotifyAction:
         file_uid = event.get("file_uid") or ""
         deep_link = self._deep_link(ctx, event)
 
-        # Render a configured template if set (managed under System > Notification
-        # templates), else the built-in default body.
+        # Render a configured template if set (managed under System → Email
+        # templates → Event notifications), else the built-in default body.
         tpl = None
         if config.template:
             try:
@@ -121,7 +151,7 @@ class NotifyAction:
         if tpl:
             subject, text, html = self._render_template(tpl, etype, event, deep_link, ctx)
         else:
-            subject = f"[{event.get('tenant', ctx.tenant)}] {etype}"
+            subject = _header_safe(f"[{event.get('tenant', ctx.tenant)}] {etype}")
             text, html = self._body(etype, event, deep_link)
 
         sent, seen = 0, set()
@@ -163,7 +193,13 @@ class NotifyAction:
     def _render_template(tpl: dict, etype: str, event: dict, link: str,
                          ctx: ActionContext) -> tuple[str, str, str]:
         """Substitute {placeholder} tokens in a stored template. Unknown tokens and
-        literal braces are left untouched (explicit token replace, not str.format)."""
+        literal braces are left untouched (explicit token replace, not str.format).
+
+        Values are attacker-controlled (a file name is any non-empty string; an
+        extracted value comes from an LLM reading the document), so (S4):
+        the HTML body gets them HTML-escaped (quotes too: they may sit in an
+        attribute), the plain-text body gets them as typed, and the subject is
+        kept to one header line. Not escaped there: a subject is not HTML."""
         values = {
             "actor": event.get("actor") or "",
             "event": etype or "",
@@ -179,20 +215,16 @@ class NotifyAction:
         for k, v in (event.get("template_values") or {}).items():
             values.setdefault(str(k), "" if v is None else str(v))
 
-        def render(s: str) -> str:
-            for k, v in values.items():
-                s = s.replace("{" + k + "}", str(v))
-            return s
-
-        subject = render(tpl.get("subject") or f"[{values['tenant']}] {etype}")
-        text = render(tpl.get("body_text") or "")
-        html = render(tpl.get("body_html") or "")
+        subject = _header_safe(_fill(tpl.get("subject") or "[{tenant}] {event}", values,
+                                     _header_safe))
+        text = _fill(tpl.get("body_text") or "", values, lambda v: v)
+        html = _fill(tpl.get("body_html") or "", values, _esc)
         if not text and not html:
             # An empty template still sends something sensible.
             line = f"{values['actor'] or 'someone'} triggered {etype} on {values['name']}."
             text = f"{line}\n\n{link}" if link else line
         if not html and text:
-            html = "<pre>" + text.replace("<", "&lt;") + "</pre>"
+            html = "<pre>" + _html.escape(text, quote=True) + "</pre>"
         return subject, text, html
 
     @staticmethod
@@ -201,6 +233,6 @@ class NotifyAction:
         actor = event.get("actor") or "someone"
         line = f"{actor} triggered {etype} on {name}."
         text = f"{line}\n\n{link}" if link else line
-        html = (f"<p>{line}</p>"
-                + (f'<p><a href="{link}">Open in the app</a></p>' if link else ""))
+        html = (f"<p>{_esc(actor)} triggered {_esc(str(etype))} on {_esc(name)}.</p>"
+                + (f'<p><a href="{_esc(link)}">Open in the app</a></p>' if link else ""))
         return text, html
