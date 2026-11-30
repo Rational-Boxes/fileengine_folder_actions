@@ -33,8 +33,12 @@ MEMBERS = {
 }
 
 
+asked_roles = []
+
+
 def _ctx(readable, role_members=()):
     sent, asked = [], []
+    asked_roles.clear()
 
     class Mailer:
         configured = True
@@ -48,9 +52,14 @@ def _ctx(readable, role_members=()):
             assert tenant == "acme"
             return MEMBERS.get(ident)
 
+        def role_members(self, role, tenant=None):
+            assert tenant == "acme"
+            asked_roles.append(role)
+            return [MEMBERS[u] for u in role_members]
+
     class Core:
         def users_for_role(self, role):
-            return list(role_members)
+            raise AssertionError("role members come from the directory, not the core")
 
         def principal_can_read(self, identity, uid):
             asked.append((identity.user, uid))
@@ -94,13 +103,36 @@ def test_a_member_without_an_address_is_skipped():
     ctx, sent, _ = _ctx(readable={("nomail", "f1")})
     r = _run(["nomail"], ctx)
     assert sent == [] and r.status == STATUS_SKIPPED
+    assert r.detail["no_address"] == 1 and r.detail["not_member"] == 0
 
 
-def test_role_members_are_each_checked():
+def test_a_role_emails_its_members_who_can_read_the_file():
+    # The role came out of the directory; each member is still access-checked.
     ctx, sent, asked = _ctx(readable={("bob", "f1")}, role_members=["ann", "bob"])
-    _run(["role:qa"], ctx)
+    r = _run(["role:qa"], ctx)
+    assert asked_roles == ["qa"]
     assert sent == ["bob@acme.test"]
     assert {u for u, _ in asked} == {"ann", "bob"}
+    assert r.detail["no_access"] == 1
+
+
+def test_a_role_and_a_named_member_of_it_are_emailed_once():
+    ctx, sent, asked = _ctx(readable={("ann", "f1"), ("bob", "f1")}, role_members=["ann", "bob"])
+    _run(["ann", "role:qa"], ctx)
+    assert sorted(sent) == ["ann@acme.test", "bob@acme.test"]
+    assert sorted(asked) == [("ann", "f1"), ("bob", "f1")]
+
+
+def test_the_actor_is_not_emailed_through_their_role():
+    ctx, sent, _ = _ctx(readable={("ann", "f1"), ("bob", "f1")}, role_members=["ann", "bob"])
+    _run(["role:qa"], ctx, actor="bob")
+    assert sent == ["ann@acme.test"]
+
+
+def test_an_empty_role_sends_nothing():
+    ctx, sent, _ = _ctx(readable=set(), role_members=[])
+    r = _run(["role:nobody"], ctx)
+    assert sent == [] and r.status == STATUS_SKIPPED
 
 
 def test_one_check_per_person_even_when_listed_twice():
