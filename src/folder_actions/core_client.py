@@ -201,6 +201,36 @@ class CoreClient:
         except Exception:
             return []
 
+    def principal_can_read(self, identity: Identity, uid: str) -> bool:
+        """Whether ``identity`` (a principal resolved from the directory, with the
+        roles they hold in this tenant) may READ ``uid``, asked AS THEM.
+
+        Asked as the principal, not the service: roles are request-borne (core
+        ``user_roles`` is empty), so a check about someone else from the service's
+        own session would see them role-less. Paired with ``entity_exists``,
+        because CheckPermission says yes about a uid that does not exist (read by
+        default, no rule matches). Any error is a no: this gates who is told
+        about a file."""
+        if not uid or identity is None or not identity.user:
+            return False
+        mf = None
+        try:
+            mf = client_for(Identity(user=identity.user, roles=list(identity.roles or []),
+                                     tenant=self.tenant, authenticated=False,
+                                     email=getattr(identity, "email", "")), self.config)
+            if not mf.check_permission(uid, "r", tenant=self.tenant):
+                return False
+            return bool(mf.entity_exists(uid))
+        except Exception:
+            log.warning("read check for %s on %s failed", identity.user, uid, exc_info=True)
+            return False
+        finally:
+            if mf is not None:
+                try:
+                    mf.close()
+                except Exception:
+                    pass
+
     def get_resource_acls(self, uid: str) -> list[dict]:
         """A resource's own explicit ACL rules (see client.get_resource_acls)."""
         return list(self._client().get_resource_acls(uid, tenant=self.tenant) or [])

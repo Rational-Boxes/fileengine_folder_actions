@@ -169,7 +169,8 @@ def test_notify_resolves_recipients_in_the_events_tenant():
             return True
 
     def ctx(tenant):
-        return types.SimpleNamespace(tenant=tenant, folder_uid="f", binding_id="b", core=None,
+        core = types.SimpleNamespace(principal_can_read=lambda ident, uid: True)
+        return types.SimpleNamespace(tenant=tenant, folder_uid="f", binding_id="b", core=core,
                                      mailer=Mailer(), directory=Dir(), store=None,
                                      config=types.SimpleNamespace(frontend_base_url=""))
     ev = {"type": "file.created", "actor": "bob", "file_uid": "f1", "name": "n"}

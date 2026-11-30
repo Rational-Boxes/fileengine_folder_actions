@@ -363,11 +363,17 @@ third-party plug-in composed from these types is configurable out of the box.
   `template` is an optional reference to a stored **event-notification email
   template** (§7.2.1); blank uses the built-in default body.
 - **Behavior:** resolve recipients to email addresses —
-  - a user → LDAP `mail` (fallback: the uid if it is an address);
+  - a user → LDAP `mail` of a **member of the event's tenant**. An address
+    that does not resolve to a member is never used as typed — it is dropped;
   - a `role:<name>` → **all members** of the tenant role via
     `list_members(tenant, role)` then `get_user(uid).mail` (the LDAP bind-DN
     placeholder is filtered out) — this is the spec's "all users in a role are
     emailed."
+  - **Access:** each resolved recipient must be able to READ the file the
+    email is about (the binding's folder for `file.deleted`), checked AS the
+    recipient with their roles in the tenant, and the file must exist. Anyone
+    else is left out (counted as `not_member` / `no_access` in the result); any
+    error checking is a no.
   - Send **in real time** (per event, not digested) via the SMTP mailer,
     best-effort. Email body deep-links to the file/version/thread in the SPA.
 - **De-dupe:** no self-notification (recipient == `actor` skipped), and
