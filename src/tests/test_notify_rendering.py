@@ -48,7 +48,9 @@ def _ctx(**kw):
 
     ctx = types.SimpleNamespace(
         tenant="acme", folder_uid="fold-1", binding_id="b",
-        mailer=Mailer(), directory=Directory(), core=None, store=kw.get("store"),
+        mailer=Mailer(), directory=Directory(),
+        core=types.SimpleNamespace(principal_can_read=lambda ident, uid: True),
+        store=kw.get("store"),
         config=types.SimpleNamespace(frontend_base_url="https://app.example"),
     )
     return ctx, sent

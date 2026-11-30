@@ -19,7 +19,12 @@ On any event the binding is bound to (the binding's ``on_events`` — notify doe
 re-declare its own event list), email the configured recipients in real time (one
 email per event, not digested), best-effort via the SMTP mailer. A ``role:<name>``
 recipient fans out to all members of the tenant role. The actor is never
-self-notified; SMTP being unconfigured skips the run (logged, no email)."""
+self-notified; SMTP being unconfigured skips the run (logged, no email).
+
+Every recipient must be a MEMBER of the event's tenant and able to READ the
+file the email is about (the binding's folder, for a deleted file), checked as
+that recipient. Anyone else is left out: an email names the file, its tenant
+and who touched it, so a raw address used to send that to whoever typed it."""
 from __future__ import annotations
 
 import html as _html
@@ -101,7 +106,8 @@ class NotifyAction:
         return [
             FieldDescriptor(
                 key="recipients", label="Recipients", type="group", required=True,
-                help="Users or roles to email. A role fans out to all its members.",
+                help="Members or roles to email. A role fans out to all its members. "
+                     "Only people who can open the file are emailed.",
                 item_fields=[
                     FieldDescriptor(key="principal", label="User or role",
                                     type="principal", required=True),
@@ -154,8 +160,14 @@ class NotifyAction:
             subject = _header_safe(f"[{event.get('tenant', ctx.tenant)}] {etype}")
             text, html = self._body(etype, event, deep_link)
 
+        # What the email is about, for the access check. A deleted file is gone,
+        # so for it the recipient must be able to read the binding's folder.
+        target = (ctx.folder_uid if etype == "file.deleted" else file_uid) or ctx.folder_uid or ""
+
         sent, seen = 0, set()
         skipped_self = 0
+        not_member = no_access = 0
+        checked: dict[str, bool] = {}
         for ident_str in expanded:
             # A principal of THIS event's tenant; None for someone who holds no
             # group here, so a uid of another tenant's member is not emailed.
@@ -164,18 +176,33 @@ class NotifyAction:
             if actor and (ident_str == actor or (identity and identity.user == actor)):
                 skipped_self += 1
                 continue
-            email = (identity.email if identity and identity.email else
-                     (ident_str if "@" in ident_str else ""))
-            if not email or email in seen:
+            if identity is None or not identity.email:
+                # Not a member here (or no address on file). A raw email is never
+                # used as typed: it would reach anyone, member or not.
+                not_member += 1
+                continue
+            if identity.user not in checked:
+                checked[identity.user] = bool(target) and ctx.core.principal_can_read(identity, target)
+            if not checked[identity.user]:
+                no_access += 1
+                continue
+            email = identity.email
+            if email in seen:
                 continue
             seen.add(email)
             if ctx.mailer.send(email, subject, text, html):
                 sent += 1
 
+        if not_member or no_access:
+            log.info("notify: tenant=%s binding=%s left out %d non-member(s) and %d "
+                     "without access to %s", ctx.tenant, ctx.binding_id, not_member,
+                     no_access, target)
         if sent == 0:
             return ActionResult.skipped("no_recipients_emailed",
-                                        event=etype, self_skipped=skipped_self)
-        return ActionResult.done(event=etype, emailed=sent, file_uid=file_uid)
+                                        event=etype, self_skipped=skipped_self,
+                                        not_member=not_member, no_access=no_access)
+        return ActionResult.done(event=etype, emailed=sent, file_uid=file_uid,
+                                 not_member=not_member, no_access=no_access)
 
     @staticmethod
     def _deep_link(ctx: ActionContext, event: dict) -> str:
