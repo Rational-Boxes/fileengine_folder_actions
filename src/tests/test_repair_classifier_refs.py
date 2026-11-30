@@ -287,3 +287,58 @@ def test_the_catalog_only_reads_on_a_read_only_connection():
     # schema-qualified: no search_path change (which would need provisioning)
     assert any('"tenant_acme".action_binding' in s for s in conn.sql)
     assert conn.commits == 0
+
+
+def test_the_catalog_holds_no_transaction_open_between_queries():
+    """The catalog's reads must not pin locks for the life of the process.
+
+    In apply mode the Store's first write in a fresh process runs the tenant's
+    schema DDL (ALTER TABLE ... ADD COLUMN IF NOT EXISTS), which needs an
+    ACCESS EXCLUSIVE lock. A catalog connection left inside a transaction holds
+    ACCESS SHARE on the same tables, so the tool deadlocked against ITSELF —
+    and, worse, every later query on those tables (the live service's included)
+    queued behind the waiting ALTER. Production, 2026-11-30, arcdigital: hung
+    until killed; one reconcile sweep timed out."""
+    conn = _Conn()
+    rep.Catalog(conn)
+    assert getattr(conn, "autocommit", False) is True
+
+
+def test_a_real_catalog_read_does_not_block_schema_ddl():
+    """The same, against a real Postgres (the dev database the app is
+    configured for): after catalog reads, a second connection can still take
+    the ACCESS EXCLUSIVE lock the Store's provisioning needs."""
+    import uuid
+
+    psycopg = pytest.importorskip("psycopg")
+    from folder_actions.config import Config, load_dotenv
+    load_dotenv()
+    cfg = Config()
+    try:
+        admin = psycopg.connect(cfg.pg_dsn, autocommit=True, connect_timeout=3)
+    except Exception as e:  # pragma: no cover - only without a database
+        pytest.skip(f"no database: {e}")
+    tenant = "zzlock" + uuid.uuid4().hex[:8]
+    schema = f'"tenant_{tenant}"'
+    try:
+        from folder_actions.db import ensure_tenant_schema
+        ensure_tenant_schema(admin, tenant)          # the app's own tables
+        reader = psycopg.connect(cfg.pg_dsn, connect_timeout=3)
+        try:
+            cat = rep.Catalog(reader)
+            cat.dangling(tenant)
+            cat.sets(tenant)
+            writer = psycopg.connect(cfg.pg_dsn, autocommit=True, connect_timeout=3)
+            try:
+                with writer.cursor() as cur:
+                    cur.execute("SET lock_timeout = '3s'")
+                    cur.execute(f"ALTER TABLE {schema}.action_binding "
+                                "ADD COLUMN IF NOT EXISTS zz_probe integer")
+            finally:
+                writer.close()
+        finally:
+            reader.close()
+    finally:
+        with admin.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        admin.close()

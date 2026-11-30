@@ -69,6 +69,14 @@ class Catalog:
 
     def __init__(self, conn):
         self.conn = conn
+        # AUTOCOMMIT, so no read leaves a transaction open. A catalog connection
+        # held inside a transaction pins ACCESS SHARE locks on every table it
+        # touched; in apply mode the Store's first write runs the tenant's
+        # schema DDL, which waits for ACCESS EXCLUSIVE on those same tables — the
+        # tool deadlocked against itself, and every later query on the tables
+        # (the live service's too) queued behind the waiting ALTER. Production,
+        # 2026-11-30. Read-only still applies to each statement.
+        conn.autocommit = True
         conn.read_only = True
 
     def _query(self, sql: str, params: Optional[tuple] = None) -> list[dict]:
