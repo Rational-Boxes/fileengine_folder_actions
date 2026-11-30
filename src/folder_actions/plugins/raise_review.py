@@ -53,7 +53,8 @@ class RaiseReviewAction:
             FieldDescriptor(
                 key="reviewers", label="Reviewers", type="principal", required=True,
                 help="Who to request a review from on the added file. A role expands "
-                     "to each of its members. Each reviewer must be able to read the file."),
+                     "to each of its members who can open the file. A person named "
+                     "here must be able to read it, or the review is not raised."),
         ]
 
     def execute(self, event: dict, config: "RaiseReviewAction.ConfigModel",
@@ -62,16 +63,34 @@ class RaiseReviewAction:
         if not file_uid:
             return ActionResult.skipped("no_file")
 
-        # Expand role:<name> to members; collect individual user reviewers.
+        # Expand role:<name> to its members, read from the directory: the core's
+        # role table is empty (roles travel on each request), so asking it gave
+        # nobody and a role reviewer raised no review. A member who cannot read
+        # the file is left out here, checked as themselves; discussion refuses
+        # the WHOLE request if any reviewer lacks access, so one such member
+        # would otherwise sink the review for everyone else in the role. A
+        # reviewer named individually is passed through as before, and still
+        # refused by discussion if they cannot see the file.
         reviewers: list[str] = []
+        role_no_access = 0
+        checked: dict[str, bool] = {}
         for r in config.reviewers:
             r = (r or "").strip()
             if not r:
                 continue
             if r.lower().startswith("role:"):
-                reviewers.extend(ctx.core.users_for_role(r.split(":", 1)[1].strip()))
+                for m in ctx.directory.role_members(r.split(":", 1)[1].strip(), tenant=ctx.tenant):
+                    if m.user not in checked:
+                        checked[m.user] = ctx.core.principal_can_read(m, file_uid)
+                    if checked[m.user]:
+                        reviewers.append(m.user)
+                    else:
+                        role_no_access += 1
             else:
                 reviewers.append(r)
+        if role_no_access:
+            log.info("raise_review: tenant=%s binding=%s left out %d role member(s) "
+                     "without access to %s", ctx.tenant, ctx.binding_id, role_no_access, file_uid)
 
         # De-dupe and never ask the actor to review their own addition.
         actor = (event.get("actor") or "").strip()
@@ -83,13 +102,14 @@ class RaiseReviewAction:
                 seen.add(u)
                 final.append(u)
         if not final:
-            return ActionResult.skipped("no_reviewers")
+            return ActionResult.skipped("no_reviewers", role_no_access=role_no_access)
 
         version = event.get("version") or ""
         status, body = ctx.discussion.raise_review(file_uid, final, ctx.tenant, version=version)
         if status in (200, 201):
             n = len(body.get("reviews") or []) or len(final)
-            return ActionResult.done(file_uid=file_uid, reviewers=final, reviews=n)
+            return ActionResult.done(file_uid=file_uid, reviewers=final, reviews=n,
+                                     role_no_access=role_no_access)
         if status == 422:
             # One or more reviewers can't access the file (discussion error-marks them).
             return ActionResult.skipped("reviewers_no_access",

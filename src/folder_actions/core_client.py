@@ -196,6 +196,10 @@ class CoreClient:
         return bytes(got[:n])
 
     def users_for_role(self, role: str) -> list[str]:
+        """The core's OWN role assignments, which are effectively always empty:
+        roles are request-borne and membership lives in the directory. For who
+        is in a role, use ``Directory.role_members``. Kept for callers that
+        really mean the core's table; no plug-in should."""
         try:
             return list(self._client().get_users_for_role(role, tenant=self.tenant) or [])
         except Exception:
