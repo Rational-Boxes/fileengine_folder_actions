@@ -365,10 +365,15 @@ third-party plug-in composed from these types is configurable out of the box.
 - **Behavior:** resolve recipients to email addresses —
   - a user → LDAP `mail` of a **member of the event's tenant**. An address
     that does not resolve to a member is never used as typed — it is dropped;
-  - a `role:<name>` → **all members** of the tenant role via
-    `list_members(tenant, role)` then `get_user(uid).mail` (the LDAP bind-DN
-    placeholder is filtered out) — this is the spec's "all users in a role are
-    emailed."
+  - a `role:<name>` → **all members** of that group in the event's tenant,
+    read from the directory (`Directory.role_members`: the group's `member` DNs,
+    each person's `mail`, or their uid when it is an address). Never from the
+    core: its role table is empty (roles travel on each request), which is why
+    role recipients once reached nobody. Left out: the bind-DN placeholder,
+    entries outside the user base or inside the service base, service
+    principals, entries that no longer resolve. A reserved name has no members;
+    `tenant_admin` means `administrators`. At most 500 per role. Each member
+    then passes the same access check as anyone named individually.
   - **Access:** each resolved recipient must be able to READ the file the
     email is about (the binding's folder for `file.deleted`), checked AS the
     recipient with their roles in the tenant, and the file must exist. Anyone
