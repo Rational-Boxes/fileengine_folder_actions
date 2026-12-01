@@ -189,7 +189,11 @@ class Directory:
         scope = tenant or cfg.tenant
         out: list[Identity] = []
         try:
-            svc.search(cfg.ldap_user_base, f"(|(uid=*{q}*)(mail=*{q}*)(cn=*{q}*))",
+            # Escaped: the query is what someone typed, and unescaped it could
+            # add conditions (on any attribute, under the service bind) or
+            # wildcards to the filter.
+            e = escape_filter_chars(q)
+            svc.search(cfg.ldap_user_base, f"(|(uid=*{e}*)(mail=*{e}*)(cn=*{e}*))",
                        search_scope=SUBTREE, attributes=["uid", "cn", "mail"], size_limit=limit * 4)
             for entry in svc.entries[:limit]:
                 uid = str(entry.uid) if "uid" in entry else ""

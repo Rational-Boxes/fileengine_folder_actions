@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 from ldap3 import Server, Connection, ALL, SUBTREE
+from ldap3.utils.conv import escape_filter_chars
 from ldap3.core.exceptions import LDAPException
 
 from .failover import CircuitBreaker
@@ -117,7 +118,7 @@ def _authenticate_against(uri: str, cfg, username: str, password: str,
         if svc_base:
             bases.append(svc_base)
         for b in bases:
-            svc.search(b, f"(|(uid={username})(mail={username}))",
+            svc.search(b, f"(|(uid={escape_filter_chars(username)})(mail={escape_filter_chars(username)}))",
                        search_scope=SUBTREE, attributes=["cn"])
             if svc.entries:
                 break
