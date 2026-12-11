@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo-dark-bg.svg">
+    <img src="assets/branding/logo-light-bg.svg" alt="FileEngine logo" width="160">
+  </picture>
+</p>
+
 # folder_actions
 
 FastAPI service that binds custom, extensible **actions** to a **virtual folder** in
