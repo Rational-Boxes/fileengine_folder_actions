@@ -22,14 +22,23 @@ is native in PostgreSQL 13+ (no extension needed). NOTE: this string is fed thro
 ``str.format`` — every literal ``{`` / ``}`` must be doubled."""
 from __future__ import annotations
 
-import re
-
-_UNSAFE = re.compile(r"[^A-Za-z0-9_]")
+from .tenant_access import valid_tenant_name
 
 
 def schema_name(tenant: str) -> str:
-    t = (tenant or "").strip()
-    return "tenant_default" if not t else "tenant_" + _UNSAFE.sub("_", t)
+    """``tenant_<name>`` for a tenant name ([a-z0-9_]+ after lower-casing).
+
+    An unusable name raises ``ValueError``. It used to be sanitised (every other
+    byte became ``_``), which mapped distinct strings such as ``a-b``, ``a.b`` and
+    ``a_b`` onto ONE schema, i.e. one tenant's data (decision 1, 2026-12-30).
+    Empty still means the default tenant."""
+    t = tenant or ""
+    if not t:
+        return "tenant_default"
+    name = valid_tenant_name(t)     # no strip: "acme\n" is not "acme"
+    if not name:
+        raise ValueError(f"not a tenant name: {str(t)[:80]!r}")
+    return "tenant_" + name
 
 
 _TENANT_DDL = '''

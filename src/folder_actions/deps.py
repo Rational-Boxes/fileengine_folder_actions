@@ -36,6 +36,10 @@ def identity(request: Request) -> Identity:
     config = request.app.state.config
     headers = {k.lower(): v for k, v in request.headers.items()}
     tenant = extract_tenant(headers, headers.get("host", ""), config.tenant)
+    # An X-Tenant that is not a tenant name ([a-z0-9_]+) is refused before any
+    # credential is looked at, never passed on (decision 1, 2026-12-30).
+    if not tenant:
+        raise HTTPException(status_code=400, detail="invalid X-Tenant")
     ident = resolve_identity(
         headers.get("authorization", ""), tenant, config,
         request.app.state.token_store,

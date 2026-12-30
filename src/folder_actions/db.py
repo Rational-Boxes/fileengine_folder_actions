@@ -104,13 +104,13 @@ def connect_for_tenant(config: Config, tenant: str, provision: bool = False, rea
     which meant every caller passing it re-provisioned on EVERY call, so
     idempotent-and-therefore-harmless DDL was running under every concurrent
     request for the life of the process."""
+    name = schema_name(tenant)      # before connecting: an unusable name raises, leak-free
     conn = connect(config, readonly=readonly)
     # Provision on demand — including read-only reads, so a tenant whose *first*
     # request is a dashboard/search read doesn't hit missing tables. Skip DDL only
     # when this connection is a read-only replica (a standby can't run it; the
     # master keeps the schema in sync).
     on_replica = readonly and getattr(config, "pg_replica_enabled", False)
-    name = schema_name(tenant)
     if tenant not in _provisioned and not on_replica:
         with _provision_lock:
             if tenant not in _provisioned:   # another thread may have just done it
