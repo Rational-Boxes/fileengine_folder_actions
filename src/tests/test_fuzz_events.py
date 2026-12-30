@@ -10,7 +10,8 @@ Properties (stronger than "did not throw" where one exists):
 - ``EventConsumer.handle`` never raises for any dict envelope, returns a bool,
   and runs the action only when the event type is exactly one the binding
   listens for.
-Known product bugs found here are pinned below as strict xfails."""
+Product bugs found here (deep nesting, non-object payloads) are fixed and kept
+below as regression tests."""
 import json
 
 import pytest
@@ -75,20 +76,11 @@ def test_parse_payload_of_a_missing_or_undecodable_field_is_empty():
     assert _parse_payload({b"payload": b"not json"}) == {}
 
 
-@pytest.mark.xfail(strict=True, raises=RecursionError, reason=(
-    "PRODUCT BUG: a deeply nested payload raises RecursionError out of _parse_payload "
-    "(only ValueError/TypeError are caught). RedisEventSource.read() calls it outside "
-    "run_forever's per-entry try, so one hostile entry stops the consumer, and on "
-    "restart the same entry poisons read_pending/claim_stale."))
 def test_a_deeply_nested_payload_is_rejected_not_raised():
     raw = ("[" * 100_000 + "]" * 100_000).encode()
     assert _parse_payload({b"payload": raw}) == {}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG (minor): a JSON payload that is not an object (list/number/null/"
-    "string) comes back as that value, not a dict; EventConsumer.handle then raises "
-    "AttributeError on .get (caught and acked by the loop, but logged as a crash)."))
 @pytest.mark.parametrize("raw", [b"[1]", b"5", b"null", b'"s"'])
 def test_a_non_object_payload_is_an_empty_event(raw):
     assert _parse_payload({b"payload": raw}) == {}

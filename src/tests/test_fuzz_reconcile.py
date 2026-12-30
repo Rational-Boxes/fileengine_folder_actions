@@ -128,16 +128,12 @@ class Store:
 
 def _uid(r, n):
     if r.random() < 0.08:
-        # hostile but bounded; no lone surrogates -- the core's uids arrive via
-        # protobuf, which cannot carry them (pinned separately below)
+        # hostile but bounded, lone surrogates included (an unencodable uid is
+        # now one entry's error, not an aborted sweep)
         # (and never empty: the core never lists an entry without a uid, and an
         # empty file_uid deliberately skips the content collapse in the consumer)
-        return r.choice([s for s in STRINGS[:9] if s and not _surrogate(s)] + TRAVERSAL[:4])[:200]
+        return r.choice([s for s in STRINGS[:9] if s] + TRAVERSAL[:4])[:200]
     return f"u{r.randrange(n)}"
-
-
-def _surrogate(text):
-    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
 
 
 def _world(r):
@@ -273,11 +269,6 @@ def test_a_failed_run_does_not_cover_the_file():
     assert store.run_covers_file("default", "b1", "x", "v1", NOW - timedelta(hours=1)) is False
 
 
-@pytest.mark.xfail(strict=True, raises=UnicodeEncodeError, reason=(
-    "PRODUCT BUG (low; not reachable through protobuf): Reconciler._dispatch builds "
-    "_event_id() OUTSIDE its try, so a uid/version that cannot be UTF-8 encoded raises "
-    "out of sweep_tenant instead of counting an error. The tenant's sweep then aborts "
-    "before _advance on every run, so its watermark never moves again."))
 def test_an_unencodable_version_is_an_error_count_not_an_aborted_sweep():
     core = Core({"F": [Entry("a", modified_at=NOW)]}, {"a": "\ud800"}, {"a": "F"})
     b = {"id": "b1", "folder_uid": "F", "recursive": False, "enabled": True,

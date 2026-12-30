@@ -73,6 +73,10 @@ OPS_BY_TYPE = {
 _NO_VALUE = {"found", "not_found", "is_true", "is_false"}
 OPERATORS = sorted(set().union(*OPS_BY_TYPE.values()))
 _MAX_SUBFOLDER_DEPTH = 3
+# within_days is evaluated as today + N days; past timedelta's/date's range that
+# raised OverflowError on every document. 1000 years is far beyond any real use
+# and far inside the calendar.
+_MAX_WITHIN_DAYS = 366_000
 
 
 class RuleError(ValueError):
@@ -96,7 +100,10 @@ def _date(text: str, where: str, today: Optional[_dt.date] = None) -> _dt.date:
     t = str(text).strip().lower()
     m = re.fullmatch(r"today\s*([+-]\s*\d+)?\s*d?", t)
     if m:
-        return today + _dt.timedelta(days=int((m.group(1) or "0").replace(" ", "")))
+        try:
+            return today + _dt.timedelta(days=int((m.group(1) or "0").replace(" ", "")))
+        except OverflowError:
+            raise RuleError(f"{where}: {text!r} is outside the calendar")
     try:
         return _dt.date.fromisoformat(t[:10])
     except ValueError:
@@ -106,6 +113,8 @@ def _date(text: str, where: str, today: Optional[_dt.date] = None) -> _dt.date:
 def check_condition(cond: dict, fields: dict) -> None:
     """Refuse a condition that cannot be evaluated against these fields."""
     name, op, value = cond.get("field") or "", cond.get("op") or "", cond.get("value")
+    if not isinstance(name, str) or not isinstance(op, str):
+        raise RuleError("a condition's field and operator must be text")
     where = f"condition {name or op!r}"
     if op in _SPECIAL:
         return
@@ -131,6 +140,12 @@ def check_condition(cond: dict, fields: dict) -> None:
     elif ftype == "date":
         if not str(value).strip().isdigit():
             raise RuleError(f"{where}: within_days takes a number of days")
+        try:
+            days = int(str(value).strip())
+        except ValueError:                     # e.g. superscript digits
+            raise RuleError(f"{where}: within_days takes a number of days")
+        if days > _MAX_WITHIN_DAYS:
+            raise RuleError(f"{where}: within_days is at most {_MAX_WITHIN_DAYS}")
     elif op == "matches":
         try:
             re.compile(str(value))
@@ -190,7 +205,7 @@ def condition_holds(cond: dict, fields: dict, data: dict, info: dict,
                 return t <= d <= t + _dt.timedelta(days=int(arg))
             ref = _date(arg, "value", today)
             return {"before": d < ref, "after": d > ref, "on": d == ref}[op]
-    except (ValueError, TypeError, RuleError):
+    except (ValueError, TypeError, OverflowError, RuleError):
         return False
     return False
 
@@ -212,7 +227,14 @@ def render(template: str, data: dict, fields: dict) -> str:
             text = f"{text} {v['unit']}"
         return _UNSAFE.sub("-", text)
     out = re.sub(r"\{([A-Za-z_][A-Za-z0-9_.\-]*)\}", sub, template or "")
-    return re.sub(r"\s+", " ", out).strip(" .-")
+    out = re.sub(r"\s+", " ", out)
+    # Values cannot add a "/" (it is replaced above), but a value of "." or ".."
+    # between two of the template's "/" would still be a dot sub-folder segment
+    # (ensure_folder(dest, "..")). Such a segment renders empty, and empty
+    # segments are skipped by the move/copy action.
+    out = "/".join("" if seg.strip(" .") == "" and "." in seg else seg
+                   for seg in out.split("/"))
+    return out.strip(" .-")
 
 
 def template_fields(template: str):
@@ -239,10 +261,15 @@ class ExtractionRulesAction:
         @classmethod
         def _rows(cls, v):
             out = []
+            if not isinstance(v or [], list):
+                raise ValueError("rules must be a list")
             for r in v or []:
                 if not isinstance(r, dict):
                     continue
                 r = dict(r)
+                for k in ("conditions", "reviewers", "recipients"):
+                    if not isinstance(r.get(k) or [], list):
+                        raise ValueError(f"{k} must be a list")
                 r["conditions"] = [c for c in (r.get("conditions") or [])
                                    if isinstance(c, dict) and (c.get("op") or c.get("field"))]
                 for k in ("reviewers", "recipients"):
@@ -330,6 +357,10 @@ class ExtractionRulesAction:
             raise RuleError("match must be 'first' or 'all'")
         for i, r in enumerate(m.rules, 1):
             label = r.get("name") or f"rule {i}"
+            for key in ("action", "destination", "subfolder", "name_template",
+                        "metadata_prefix", "template"):
+                if r.get(key) is not None and not isinstance(r.get(key), str):
+                    raise RuleError(f"{label}: {key} must be text")
             if r.get("action") not in ACTIONS:
                 raise RuleError(f"{label}: choose an action")
             for c in r.get("conditions") or []:
@@ -433,7 +464,7 @@ class ExtractionRulesAction:
                     return {"name": new_name or info.name}
                 dest = r.get("destination")
                 for part in [p for p in render(r.get("subfolder") or "", data, fields)
-                             .split("/") if p.strip()][:_MAX_SUBFOLDER_DEPTH]:
+                             .split("/") if p.strip(" .")][:_MAX_SUBFOLDER_DEPTH]:
                     dest = ctx.core.ensure_folder(dest, part.strip())
                 if action == "move":
                     if getattr(info, "parent_uid", None) != dest or (new_name and
