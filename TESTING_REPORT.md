@@ -141,6 +141,21 @@ New tests: `test_within_days_at_the_bound_is_accepted_and_evaluates` (bound edge
 
 The dev Postgres on :5434 was up for this run, so `test_repair_classifier_refs.py::test_a_real_catalog_read_does_not_block_schema_ddl` ran and passed (it creates and drops its own `tenant_zzlock<random>` schema). Whole suite: 386 passed, 0 skipped. No test in this repo targets Redis, LDAP or MinIO for real (all fakes), so there were no further live suites to run.
 
+### Decision 1: the tenant name rule (2026-12-30)
+
+A tenant name taken from a request is a tenant only if it FULLY matches `[a-z0-9_]+` after lower-casing (the console's `TENANT_ID` rule, as webdav_bridge's `extractTenantFromHostname` applies it). Before this, an `X-Tenant` was passed through verbatim and `schema_name` sanitised whatever it was given.
+
+| change | fix |
+|---|---|
+| shared rule | `src/folder_actions/tenant_access.py`: `TENANT_NAME` + `valid_tenant_name` (ASCII only, since `str.lower` folds KELVIN SIGN onto `k`; `fullmatch`). The block is byte-identical in every Python door's copy. |
+| `X-Tenant` | `http_auth.py` `extract_tenant`: only HTTP whitespace (space/tab) is trimmed; an unusable non-reserved value gives `""` (never the raw value, never the Host's tenant). Reserved names keep their handling. |
+| request fail-closed | `deps.py` `identity`: `""` is a 400 `invalid X-Tenant` before any credential is resolved. |
+| Host label | `http_auth.py`: an unusable label (after the `-` split and lower-casing) is no tenant, i.e. the configured default. |
+| schema name | `schema.py` `schema_name`: lower-cases and requires the rule, else `ValueError`; empty is still `tenant_default`. `a-b`, `a.b` and `a_b` no longer share ONE schema. `db.connect_for_tenant` computes it before opening a connection (no leak). |
+| event tenants | `consumer.py` `handle`: an event whose tenant is not a tenant name is logged (warning) and acked, not dispatched. The reconcile sweep already isolates a per-tenant failure, and the slugs it reads back from `tenant_*` schemas always satisfy the rule. |
+
+Tests: `src/tests/test_tenant_name_rule.py` (61 cases), `src/tests/test_fuzz_tenant_name.py` (3 targets against an independent oracle, with wrong types, NUL, newlines, DN specials, homoglyphs, KELVIN SIGN/dotted I, 5000 chars). New mutants M37 to M43: **43/43 killed**. Whole suite: **450 passed**, 0 skipped (the :5434 DB test ran). Fuzz: 40 passed at the default seed and at `FUZZ_ITERATIONS=1000` with seeds 3 and 41.
+
 ## Decisions needed
 
 None.
@@ -154,3 +169,5 @@ None.
 
 - Saving an `extraction_rules` binding with `within_days` above 366000 is now refused with 422. An already-saved binding with such a value keeps loading; that condition now evaluates to False instead of recording an `exception` for every document. Nothing to check in env config.
 - No env keys changed.
+- Tenant name rule (decision 1): a request whose `X-Tenant` is not `[a-z0-9_]+` (after lower-casing) now gets 400 `invalid X-Tenant`; it used to be used verbatim. A case variant (`ACME`) now acts as `acme`.
+- `schema_name` now refuses a tenant it used to sanitise (e.g. `acme-drive` used to become `tenant_acme_drive`); core events for such a tenant are skipped with a warning. Before deploying, check production for schemas created under the old mapping that the new one no longer reaches: `SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'tenant\_%' AND schema_name !~ '^tenant_[a-z0-9_]+$'` in the folder_actions database (upper-case letters would be the case). None on dev.
