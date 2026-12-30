@@ -189,6 +189,9 @@ tenant; a seeded fuzz over labels mixing ASCII with those letters against an
 oracle that validates the raw segment. Mutant M40b (validate the lower-cased
 label again); M40 re-pointed at the changed source line.
 
+Results: full suite 458 passed; tenant-rule and fuzz tests at FUZZ_ITERATIONS=1000,
+seeds 1 and 99: green; mutation harness **44/44 killed**.
+
 ### Deploy note
 
 - A Host label containing non-ASCII letters that lower-case to ASCII now resolves
