@@ -29,6 +29,7 @@ from dataclasses import replace
 from typing import Optional, Tuple
 
 from .ldap_auth import Identity, authenticate
+from .tenant_access import valid_tenant_name
 from .token_store import TokenStore
 
 
@@ -58,18 +59,28 @@ def _reserved_labels() -> frozenset:
 
 def extract_tenant(headers: dict, host: str, default: str) -> str:
     reserved = _reserved_labels()
-    explicit = (headers.get("x-tenant") or "").strip()
+    # Only HTTP's optional whitespace is trimmed: any other byte (a newline,
+    # say) is part of the value and fails the tenant-name rule below.
+    explicit = (headers.get("x-tenant") or "").strip(" \t")
     # A reserved name in X-Tenant is ignored, not obeyed — as the bridge's
     # resolveTenant does — so the header cannot name the sign-in origin either.
     if explicit and explicit.lower() not in reserved:
-        return explicit
+        # Any other explicit name must be a tenant name ([a-z0-9_]+ after
+        # lower-casing). One that is not is refused (""), never passed through
+        # verbatim and never swapped for the Host's tenant: the caller asked for
+        # a tenant that cannot exist, so the door answers 400.
+        return valid_tenant_name(explicit)
     host = (host or "").split(":", 1)[0]
     labels = host.split(".")
     if len(labels) >= 3:
         # Tenant ids contain no hyphen; <tenant>-<interface> resolves to the tenant.
-        first = labels[0].strip().lower().split("-", 1)[0]
+        raw = labels[0].strip().split("-", 1)[0]
+        first = raw.lower()
         if first and first not in reserved:
-            return first
+            # A label that is not a tenant name is "no tenant": the default.
+            # Validated BEFORE lower-casing: str.lower folds some non-ASCII
+            # letters onto ASCII ones (KELVIN SIGN -> 'k').
+            return valid_tenant_name(raw) or default
     return default
 
 

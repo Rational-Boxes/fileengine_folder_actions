@@ -10,8 +10,9 @@ Properties:
 - ``render`` output is path- and name-safe: no separator, reserved or control
   character, never ``.``/``..``, no leading/trailing space, dot or dash.
 
-The fuzz loops tolerate ONLY the crash classes pinned as strict xfails at the
-bottom (KNOWN_500S); any other exception fails with the seed and the case."""
+Any exception other than HTTPException/RuleError fails with the seed and the
+case. The cases at the bottom (KNOWN_500S etc.) were 500s before
+fix/hardening-findings and are kept as regression tests."""
 import datetime as dt
 
 import pytest
@@ -50,16 +51,6 @@ class Csai:
     def list_prompt_sets(self, tenant):
         return [{"id": "ps", "revision": 2, "managed": "application",
                  "fields": list(FIELDS.values())}]
-
-
-def _crash_is_known(plugin_name, exc, cfg) -> bool:
-    """Only the pinned save-validation crashes are tolerated (see KNOWN_500S and
-    test_a_non_dict_webhook_auth_is_refused_with_422)."""
-    if plugin_name == "extraction_rules":
-        return isinstance(exc, (TypeError, OverflowError))
-    if plugin_name == "webhook":
-        return isinstance(exc, TypeError) and not isinstance(cfg.get("auth"), (dict, type(None), str))
-    return False
 
 
 def _rand_condition(r):
@@ -130,7 +121,7 @@ def test_fuzz_binding_config_is_accepted_or_refused_never_a_500():
     r = rng("binding_config")
     cfg = Config()
     names = sorted(registry())
-    outcomes = {"accepted": 0, "refused": 0, "known_500": 0}
+    outcomes = {"accepted": 0, "refused": 0}
     for i in range(ITERATIONS):
         name = r.choice(names + ["nope", "", "../notify", "NOTIFY", "notіfy"])
         body = _rand_config(r, name)
@@ -143,9 +134,6 @@ def test_fuzz_binding_config_is_accepted_or_refused_never_a_500():
             outcomes["refused"] += 1
             continue
         except Exception as e:
-            if _crash_is_known(name, e, body):
-                outcomes["known_500"] += 1
-                continue
             pytest.fail(f"{name} config raised {type(e).__name__}: {e} -- {where(i, body)}")
         assert name in names, where(i, (name, body))
         assert isinstance(out, dict), where(i, (name, body))
@@ -165,13 +153,8 @@ def test_fuzz_check_condition_refuses_cleanly_and_accepted_ones_evaluate():
         except RuleError:
             refused += 1
             continue
-        except (TypeError, OverflowError):         # pinned below (KNOWN_500S)
-            continue
         accepted += 1
-        try:
-            got = condition_holds(cond, FIELDS, DATA, {"counts": {"dropped": 0}}, TODAY)
-        except OverflowError:                      # pinned below: within_days huge
-            continue
+        got = condition_holds(cond, FIELDS, DATA, {"counts": {"dropped": 0}}, TODAY)
         assert isinstance(got, bool), where(i, cond)
     if ITERATIONS >= 50:
         assert accepted and refused, (accepted, refused)
@@ -204,9 +187,8 @@ def test_render_neutralises_traversal_values():
         assert "/" not in out and "\\" not in out and not out.startswith("."), (value, out)
 
 
-# -------------------------------------------------- known 500s (product bugs)
-# Each pins a crash the fuzz loops above tolerate. Strict: when the product
-# refuses these with 422, the xfail flips and the tolerance can be removed.
+# ------------------------------------- former 500s (fixed: fix/hardening-findings)
+# Each was a crash the fuzz loops above used to tolerate; now refused with 422.
 
 def _rules(*conditions, **rule):
     return {"prompt_set": "ps", "rules": [{"action": "flag", "conditions": list(conditions),
@@ -229,10 +211,6 @@ KNOWN_500S = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: extraction_rules save-time validation raises TypeError/OverflowError "
-    "(not RuleError/ValidationError) on malformed rule JSON; _run_prepare only maps "
-    "ValueError to 422, so the binding POST/PUT answers 500."))
 @pytest.mark.parametrize("label", sorted(KNOWN_500S))
 def test_malformed_extraction_rules_are_refused_with_422(label):
     with pytest.raises(HTTPException) as e:
@@ -240,10 +218,6 @@ def test_malformed_extraction_rules_are_refused_with_422(label):
     assert e.value.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: render() strips dots only from the ends of the WHOLE output, so a "
-    "value of '..' or '.' between two template separators survives as a sub-folder "
-    "segment and the move/copy action calls ensure_folder(dest, '..')."))
 @pytest.mark.parametrize("value", ["..", ".", " .. "])
 def test_a_value_never_renders_a_dot_segment(value):
     fields = {"a": {"type": "string"}, "b": {"type": "string"}}
@@ -252,23 +226,23 @@ def test_a_value_never_renders_a_dot_segment(value):
     assert not {".", ".."} & set(segs), segs
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: within_days only checks isdigit() at save, so a day count past "
-    "timedelta's range (999999999 days) is accepted and then raises OverflowError on "
-    "EVERY document (condition_holds catches only ValueError/TypeError/RuleError)."))
 def test_an_out_of_range_within_days_is_refused_at_save():
     cond = {"field": "expiry", "op": "within_days", "value": str(10**10)}
-    try:
+    with pytest.raises(RuleError):
         check_condition(cond, FIELDS)
-    except RuleError:
-        return
-    assert condition_holds(cond, FIELDS, DATA, {}, TODAY) in (True, False)
+    # a rule saved before the bound existed evaluates to False, never raises
+    assert condition_holds(cond, FIELDS, DATA, {}, TODAY) is False
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT BUG: WebhookAction.ConfigModel._flat_auth calls dict(data['auth']); a "
-    "number or a list of non-pairs raises TypeError (a 'before' validator's TypeError "
-    "is not turned into a ValidationError), so the binding save answers 500."))
+def test_within_days_at_the_bound_is_accepted_and_evaluates():
+    from folder_actions.plugins.extraction_rules import _MAX_WITHIN_DAYS
+    check_condition({"field": "expiry", "op": "within_days",
+                     "value": str(_MAX_WITHIN_DAYS)}, FIELDS)
+    with pytest.raises(RuleError):
+        check_condition({"field": "expiry", "op": "within_days",
+                         "value": str(_MAX_WITHIN_DAYS + 1)}, FIELDS)
+
+
 @pytest.mark.parametrize("auth", [5, [1], [None]])
 def test_a_non_dict_webhook_auth_is_refused_with_422(auth):
     with pytest.raises(HTTPException) as e:

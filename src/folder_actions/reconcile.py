@@ -310,6 +310,17 @@ class Reconciler:
     def _dispatch(self, tenant: str, event_type: str, f: dict, version: str) -> bool:
         """Feed one synthesized event through the live dispatch path. ``False`` on an
         unexpected failure (already logged) — matching/plug-in outcomes are not errors."""
+        try:
+            return self._dispatch_one(tenant, event_type, f, version)
+        except Exception:
+            # Building the event itself can fail (e.g. a uid/version that cannot be
+            # UTF-8 encoded for the synthetic id). Count it as this entry's error:
+            # raising here aborted sweep_tenant before _advance, every run.
+            log.exception("reconcile: could not build the event for %r (%s)",
+                          f.get("uid"), event_type)
+            return False
+
+    def _dispatch_one(self, tenant: str, event_type: str, f: dict, version: str) -> bool:
         event = {
             "type": event_type,
             "event_id": _event_id(event_type, f["uid"], version),

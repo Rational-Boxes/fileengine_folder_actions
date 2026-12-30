@@ -93,7 +93,12 @@ class WebhookAction:
             if not isinstance(data, dict):
                 return data
             data = dict(data)
-            auth = dict(data.get("auth") or {})
+            try:
+                auth = dict(data.get("auth") or {})
+            except (TypeError, ValueError):
+                # dict(5) / dict([1]) raise TypeError, which a "before" validator
+                # does not turn into a ValidationError (it was a 500 at save).
+                raise ValueError("auth must be an object")
             for flat, key in (("auth_type", "type"), ("token_url", "token_url"),
                               ("client_id", "client_id"), ("scopes", "scopes")):
                 if data.get(flat) not in (None, "") and auth.get(key) in (None, ""):

@@ -148,6 +148,12 @@ def _parse_payload(fields: dict) -> dict:
     if isinstance(raw, (bytes, bytearray)):
         raw = raw.decode("utf-8", "replace")
     try:
-        return json.loads(raw)
-    except (ValueError, TypeError):
+        obj = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        # RecursionError: a deeply nested payload. This runs per entry inside
+        # read()/read_pending()/claim_stale(), outside run_forever's per-entry
+        # try, so letting it escape would stop the consumer (and re-poison it
+        # from the PEL on every restart). An empty event is skipped and acked.
         return {}
+    # Only a JSON object is an event; a list/number/null/string is not.
+    return obj if isinstance(obj, dict) else {}

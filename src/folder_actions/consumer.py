@@ -37,6 +37,7 @@ from .directory import Directory
 from .events import RedisEventSource
 from .mailer import SmtpMailer
 from .matching import bindings_for_event
+from .tenant_access import valid_tenant_name
 from .mime import MimeResolver, mime_matches
 from .plugins.base import (
     STATUS_DONE,
@@ -114,6 +115,13 @@ class EventConsumer:
         # human-gated chains (raise_review -> approve -> move -> raise_review) work.
 
         tenant = event.get("tenant") or "default"
+        # An event whose tenant is not a tenant name has no schema here (and
+        # never maps onto another tenant's): skip it, logged, rather than let
+        # every store call raise on it.
+        if not valid_tenant_name(tenant):
+            log.warning("ignoring event %s: tenant %r is not a tenant name",
+                        event_id, str(tenant)[:80])
+            return False
         core = self._core(tenant)   # bound to the event's tenant (§3.2)
         try:
             bindings = bindings_for_event(event, self.store, core)

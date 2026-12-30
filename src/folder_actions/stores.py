@@ -444,9 +444,10 @@ class Store:
 
         The schema *is* the tenant (schema.py), so ``tenant_<slug>`` schemas are the
         authoritative set for a service-wide job like the reconcile sweep — there is
-        no tenant registry table. Note ``schema_name`` is lossy (it replaces unsafe
-        characters with ``_``), so the slug is what round-trips back through it, not
-        necessarily the original LDAP tenant string."""
+        no tenant registry table. ``schema_name`` now accepts only a tenant name
+        ([a-z0-9_]+), so a slug read back here round-trips through it. (Schemas
+        created before that rule were named by replacing unsafe characters with
+        ``_``, so the slug is not necessarily the original tenant string.)"""
         conn = self._conn(readonly=True)
         try:
             with conn.cursor() as cur:
