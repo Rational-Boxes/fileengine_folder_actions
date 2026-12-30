@@ -147,6 +147,23 @@ EVENT = {"type": "extraction.complete", "file_uid": "d1", "version": "v2", "tena
          "payload": {"entry": "k1"}, "counts": {"dropped": 0}}
 
 
+class _FrozenDate(dt.date):
+    """``date.today()`` pinned to TODAY: the action reads the real clock."""
+    @classmethod
+    def today(cls):
+        return TODAY
+
+
+@pytest.fixture(autouse=True)
+def _frozen_today(monkeypatch):
+    # ExtractionRulesAction.execute evaluates conditions against the real
+    # date.today(), while DATA's expiry is a fixed 2026-12-15. Unpinned, the
+    # "within_days" rule in test_first_versus_all_and_conditions stopped holding
+    # once the wall clock passed that date (it failed from 2026-12-16).
+    from folder_actions.plugins import extraction_rules as er
+    monkeypatch.setattr(er, "_dt", NS(date=_FrozenDate, timedelta=dt.timedelta))
+
+
 def run(rules, match="first", **kw):
     c = kw.pop("ctx", None) or ctx()
     cfg = ExtractionRulesAction.ConfigModel(prompt_set="ps_door", match=match, rules=rules)

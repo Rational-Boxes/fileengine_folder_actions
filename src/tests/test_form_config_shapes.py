@@ -67,10 +67,17 @@ def test_every_plugin_accepts_what_its_own_form_saves():
     validate, for every registered plug-in."""
     required_samples = {"url": "https://x.example/h", "classifier_set_id": "cs1",
                         "prompt_set": "ps_1"}
-    for name, plugin in registry().items():
+    plugins = registry()
+    # An empty registry made this loop - and so the test - pass vacuously.
+    assert {"notify", "webhook", "sorter", "raise_review", "move_review", "extract",
+            "extraction_rules"} <= set(plugins), sorted(plugins)
+    checked = []
+    for name, plugin in plugins.items():
         cfg = _form_defaults(plugin)
         for f in plugin.config_fields():
             if f.required and f.key not in cfg and f.key in required_samples:
                 cfg[f.key] = required_samples[f.key]
         clean, _ = _split_secrets(cfg)
         plugin.ConfigModel(**clean)        # raises if the shapes disagree
+        checked.append(name)
+    assert checked == list(plugins)
