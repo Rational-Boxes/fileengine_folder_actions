@@ -163,3 +163,34 @@ def test_an_event_whose_tenant_is_not_a_tenant_name_is_skipped(tenant, caplog):
                      "tenant": tenant}) is False
     assert store.asked == [] and cores == []
     assert any("not a tenant name" in r.getMessage() for r in caplog.records)
+
+
+# ── follow-up (2026-12-30): the Host label is validated BEFORE lower-casing ──
+# str.lower folds some non-ASCII letters onto ASCII (KELVIN SIGN U+212A -> 'k'),
+# so validating the lower-cased label turned "Kcme" into tenant "kcme". Every
+# door now validates the raw label, as discussion does.
+
+@pytest.mark.parametrize("label", ["Kcme", "K", "ａｃｍｅ", "acmİ",
+                                   "ſhare", "ß", "acmé"])
+def test_a_non_ascii_host_label_is_no_tenant_even_if_it_lowercases_to_ascii(label):
+    assert http_auth.extract_tenant({}, f"{label}.example.com", "default") == "default"
+    assert http_auth.extract_tenant({}, f"{label}-drive.example.com:443", "default") == "default"
+    assert http_auth.extract_tenant({}, "ACME-drive.example.com", "default") == "acme"
+
+
+def test_fuzz_host_label_is_validated_before_lower_casing(monkeypatch):
+    import os
+    import random
+    import re as _re
+    monkeypatch.delenv("LOGIN_SUBDOMAIN", raising=False)
+    seed = os.environ.get("FUZZ_SEED", "20261230")
+    r = random.Random(f"{seed}:host-label-raw")
+    n = int(os.environ.get("FUZZ_ITERATIONS", "200"))
+    pool = "aZ09_Kİſｋéß-"
+    for i in range(n):
+        label = "".join(r.choice(pool) for _ in range(r.randint(1, 8)))
+        got = http_auth.extract_tenant({}, f"{label}.example.com", "default")
+        seg = label.strip().split("-", 1)[0]
+        ok = seg.isascii() and _re.fullmatch(r"[a-z0-9_]+", seg.lower())
+        want = seg.lower() if ok else "default"
+        assert got == want, f"FUZZ_SEED={seed} i={i} label={label!r} got={got!r}"

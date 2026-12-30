@@ -74,10 +74,13 @@ def extract_tenant(headers: dict, host: str, default: str) -> str:
     labels = host.split(".")
     if len(labels) >= 3:
         # Tenant ids contain no hyphen; <tenant>-<interface> resolves to the tenant.
-        first = labels[0].strip().lower().split("-", 1)[0]
+        raw = labels[0].strip().split("-", 1)[0]
+        first = raw.lower()
         if first and first not in reserved:
             # A label that is not a tenant name is "no tenant": the default.
-            return valid_tenant_name(first) or default
+            # Validated BEFORE lower-casing: str.lower folds some non-ASCII
+            # letters onto ASCII ones (KELVIN SIGN -> 'k').
+            return valid_tenant_name(raw) or default
     return default
 
 
