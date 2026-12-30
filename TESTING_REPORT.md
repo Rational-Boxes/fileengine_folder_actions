@@ -7,7 +7,7 @@ Everything here is hermetic: no core, LDAP, Redis or Postgres needed (one DB tes
 ```bash
 python3 -m pytest -q -p no:cacheprovider                  # whole suite (system python 3.14)
 FUZZ_ITERATIONS=2000 FUZZ_SEED=7 python3 -m pytest -q src/tests/test_fuzz_*.py
-python3 tests/mutation/run_mutations.py                   # all 25 mutants; --list; or name ids (M03 M07)
+python3 tests/mutation/run_mutations.py                   # all 36 mutants; --list; or name ids (M03 M07)
 ```
 
 - `FUZZ_ITERATIONS` sets the number of iterations per fuzz loop (default 200). `FUZZ_SEED` sets the seed (default 20261230). Every fuzz failure message starts with `FUZZ_SEED=<n> iteration=<i>: <case>`. Each test salts its own PRNG, so adding a test does not reshuffle the others. The checks that a loop "reached both outcomes" are only applied at 50 or more iterations.
@@ -23,6 +23,7 @@ python3 tests/mutation/run_mutations.py                   # all 25 mutants; --li
 |---|---|---|---|---|
 | baseline (`master` 8ae8bbe) | 334 | 1 | 1 | 0 |
 | after | 365 | 0 | 1 | 19 |
+| after `fix/hardening-findings` | 386 | 0 | 0 | 0 |
 
 - **Skipped and not run:** `test_repair_classifier_refs.py::test_a_real_catalog_read_does_not_block_schema_ddl`. It needs the dev Postgres on :5434. That port was not listening in this session; the containers that were running belong to another project and use other ports. The skip reason it prints (`no database: connection failed: ... 127.0.0.1:5434 ... refused`) is accurate.
 - The pyproject declares a `live` marker, but no test in this repo uses it. There are no other live-only gates.
@@ -95,7 +96,7 @@ python3 tests/mutation/run_mutations.py                   # all 25 mutants; --li
 
 I also ran every fuzz test with seeds 1 to 13 at 1,000 to 2,000 iterations: all pass.
 
-## Product bugs found (pinned as strict xfail; product code not changed)
+## Product bugs found (were pinned as strict xfail; all fixed, see Resolved below)
 
 1. **Deeply nested payload kills the consumer** (`events._parse_payload`). `json.loads` raises `RecursionError`, which the function does not catch. `RedisEventSource.read()` calls it outside `run_forever`'s per-entry `try`, so a single hostile entry stops the consumer. After a restart, the same entry is still pending and poisons `read_pending`/`claim_stale`. Pin: `test_a_deeply_nested_payload_is_rejected_not_raised`.
 2. **Non-object JSON payload** (minor). `[1]`, `5`, `null` and `"s"` come back as that value, not as a dict. `handle()` then raises `AttributeError`; the loop catches it, logs it as a crash and acks the entry. Pin: `test_a_non_object_payload_is_an_empty_event` (×4).
@@ -119,3 +120,37 @@ Observed but not pinned: a listing entry with an empty uid would be dispatched, 
 - `RedisEventSource` (XREADGROUP, XAUTOCLAIM, ack) has no test against Redis, only fakes.
 - Config value bounds (`timeout_s`, `max_retries`, `FA_RECONCILE_*`) have no documented range, so the fuzz checks only that out-of-range values do not crash. They are not checked for being refused.
 - After the bug fixes above, delete the matching tolerances in `_crash_is_known` (test_fuzz_config) and the input filters in test_fuzz_reconcile; the strict xfails will flip and flag it.
+
+## Resolved (fix/hardening-findings)
+
+All 19 strict xfails flipped to XPASS after the fixes and are now normal tests asserting the correct behaviour. The fuzz tolerances for these crash classes (`_crash_is_known`, the `TypeError`/`OverflowError` skips in the condition fuzz, and the lone-surrogate filter in the reconcile fuzz) are removed.
+
+| bug | fix |
+|---|---|
+| 1 deep nesting kills the consumer | `src/folder_actions/events.py` `_parse_payload`: `RecursionError` is caught per entry and the entry is an empty event (skipped and acked), so `read`/`read_pending`/`claim_stale` cannot raise on it |
+| 2 non-object payload | `events.py` `_parse_payload`: only a JSON object is returned; a list/number/null/string gives `{}` |
+| 3 500 on malformed extraction rules | `plugins/extraction_rules.py`: `check_condition` refuses a non-text field/op; the `rules` validator refuses non-list `rules`/`conditions`/`reviewers`/`recipients` (ValidationError → 422); `prepare_config` refuses non-text `action`/`destination`/`subfolder`/`name_template`/`metadata_prefix`/`template`; `_date` turns an out-of-calendar `today+N` into `RuleError` |
+| 4 within_days unbounded | `extraction_rules.py`: refused at save above `_MAX_WITHIN_DAYS` (366000 days, about 1000 years); `condition_holds` also catches `OverflowError`, so a rule saved before the bound evaluates to False instead of failing every document |
+| 5 dot sub-folder segments | `extraction_rules.py` `render`: a segment consisting only of dots/spaces renders empty (empty segments are skipped by move/copy); the move/copy loop also skips dot-only parts |
+| 6 500 on non-dict webhook auth | `plugins/webhook.py` `_flat_auth`: a `dict()` failure is raised as `ValueError`, which pydantic turns into a 422 |
+| 7 unencodable id aborts the sweep | `reconcile.py` `_dispatch`: building the event (incl. `_event_id`) is inside the per-entry `try`; it counts one error and the sweep reaches `_advance` |
+
+New tests: `test_within_days_at_the_bound_is_accepted_and_evaluates` (bound edge). New mutants M26 to M36 (one per fix); mutation result **36/36 killed**. Fuzz: default seed plus seeds 3 and 41 at `FUZZ_ITERATIONS=1000` all pass (37 tests each).
+
+### Integration (dev infra up, 2026-12-30)
+
+The dev Postgres on :5434 was up for this run, so `test_repair_classifier_refs.py::test_a_real_catalog_read_does_not_block_schema_ddl` ran and passed (it creates and drops its own `tenant_zzlock<random>` schema). Whole suite: 386 passed, 0 skipped. No test in this repo targets Redis, LDAP or MinIO for real (all fakes), so there were no further live suites to run.
+
+## Decisions needed
+
+None.
+
+## Still open
+
+- The "observed but not pinned" empty-uid listing entry (see above) is unchanged: the core never lists one.
+- The remaining gaps listed above (Postgres `Store` SQL only grep-tested, no real-Redis test of `RedisEventSource`, undocumented config bounds) are unchanged.
+
+## Deploy notes
+
+- Saving an `extraction_rules` binding with `within_days` above 366000 is now refused with 422. An already-saved binding with such a value keeps loading; that condition now evaluates to False instead of recording an `exception` for every document. Nothing to check in env config.
+- No env keys changed.
